@@ -1,0 +1,731 @@
+---
+title: "Partially Linear Additive"
+author: "龙新蕊，2021110803"
+date: "2025-08-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+
+```{r}
+install.packages("rootSolve")
+```
+
+```{r}
+library(ggplot2)
+library(mvtnorm)
+library(MASS)
+library(stats)
+library(reshape2)
+library(rgl)
+library(plotly)
+library(rootSolve)
+library(fields)
+source(file='C:/Users/adnim/Desktop/main_functions_proposed.R')
+```
+
+
+```{r}
+# 设置参数
+n <- 200  # 样本量
+rho <- 0  # 对于Model 1，rho=0；其他模型设为0.5
+alpha <- 0.5  # 参数初始值(手动改变alpha来研究不同混合比例下的模型行为)
+t <- seq(-0.5, 0.5, length.out = 101)  # 时间网格
+dt <- diff(t)[1]  # 网格间距
+T_length <- 1  # 定义域长度 [-0.5, 0.5] = 1
+
+# 计算Bayes范数平方的函数
+bayes_norm_sq <- function(f, t) {
+  log_f <- log(f)
+  # 计算积分平均: (1/|T|) * ∫ log(f(u)) du (离散求和近似连续积分)
+  mean_log_f_int <- sum(log_f * dt) / T_length
+  clr <- log_f - mean_log_f_int
+  norm_sq <- sum(clr^2 * dt)
+  return(norm_sq)
+}
+
+# 生成协变量Z
+generate_Z <- function(n, rho) {
+  Sigma <- matrix(rho, nrow = 3, ncol = 3)
+  diag(Sigma) <- 1
+  U <- mvtnorm::rmvnorm(n, mean = rep(0, 3), sigma = Sigma)
+  Z <- pnorm(U)
+  return(Z)
+}
+
+# 定义eta函数
+eta1A <- function(z1, z2) {
+  sqrt(72) * (z1 - 0.5) * (z2 - 0.5)
+}
+eta1B <- function(z1, z2) {
+  sqrt(3) * (z1 + z2)
+}
+eta2 <- function(z1, z2) {
+  scale_factor <- sqrt(2/9 - 1/8)
+  (abs(z1 - 0.5) * abs(z2 - 0.5) - 0.25) / scale_factor
+}
+
+# 生成X1和X2
+generate_X <- function(Z, alpha) {
+  n <- nrow(Z)
+  epsilon_X1 <- rnorm(n, mean = 0, sd = sqrt(1/2))
+  epsilon_X2 <- rnorm(n, mean = 0, sd = sqrt(1/2))
+  
+  X1 <- alpha * eta1A(Z[,1], Z[,2]) + 
+        sqrt(1 - alpha^2) * eta1B(Z[,1], Z[,2]) + 
+        epsilon_X1
+  
+  X2 <- eta2(Z[,1], Z[,2]) + epsilon_X2
+  
+  return(list(X1 = X1, X2 = X2))
+}
+
+```
+
+```{r}
+# 定义β函数的未归一化版本
+beta1_unnorm <- function(t, C1) {
+  (1 + (2/5)*sin(4*pi*t))^C1 
+}
+
+beta2_unnorm <- function(t, C2) {
+  (6/5 - (9/5)*pmax(abs(t) - 1/6, 0))^C2 
+}
+
+# 定义m函数的未归一化版本
+m1_unnorm <- function(z1, t, c1) {
+  (2 - exp(z1)*abs(t))^c1 
+}
+
+m2_unnorm <- function(z2, t, c2) {
+  (cos(pi*t/2))^(c2 * (z2 + z2^3)) 
+}
+
+# 找到使Bayes范数平方等于1的参数值
+find_optimal_parameter <- function(func_type, target = 1, n_samples = 1000, 
+                                  lower=0.1,upper=10,tol=1e-3,max_iter=20) {
+  
+  objective <- function(param) {
+    tryCatch({
+      if (func_type == "beta1") {
+        unnorm <- beta1_unnorm(t, param)
+        const <- sum(unnorm) * dt
+        f <- (unnorm / const) * (abs(t) <= 0.5)
+        norm_sq <- bayes_norm_sq(f, t)
+      } 
+      else if (func_type == "beta2") {
+        unnorm <- beta2_unnorm(t, param)
+        const <- sum(unnorm) * dt
+        f <- (unnorm / const) * (abs(t) <= 0.5)
+        norm_sq <- bayes_norm_sq(f, t)
+      }
+      else if (func_type == "m1") {
+        Z_samples <- runif(n_samples)
+        norms <- sapply(Z_samples, function(z) {
+          unnorm <- m1_unnorm(z, t, param)
+          const <- sum(unnorm) * dt
+          f <- (unnorm / const) * (abs(t) <= 0.5)
+          bayes_norm_sq(f, t)
+        })
+        norm_sq <- mean(norms)
+      }
+      else if (func_type == "m2") {
+        Z_samples <- runif(n_samples)
+        norms <- sapply(Z_samples, function(z) {
+          unnorm <- m2_unnorm(z, t, param)
+          const <- sum(unnorm) * dt
+          f <- (unnorm / const) * (abs(t) <= 0.5)
+          bayes_norm_sq(f, t)
+        })
+        norm_sq <- mean(norms)
+      }
+      return(norm_sq - target)
+    }, error = function(e) {
+      # 如果计算出错，返回一个很大的值
+      return(1e10)
+    })
+  }
+  
+  # # 首先检查区间端点
+  # f_lower <- objective(lower)
+  # f_upper <- objective(upper)
+  
+  # # 如果端点值同号，尝试扩展区间
+  # iter <- 0
+  # while (f_lower * f_upper > 0 && iter < max_iter) {
+  #   if (abs(f_lower) < abs(f_upper)) {
+  #     lower <- lower / 2
+  #     f_lower <- objective(lower)
+  #   } else {
+  #     upper <- upper * 2
+  #     f_upper <- objective(upper)
+  #   }
+  #   iter <- iter + 1
+  # }
+  # 
+  # # 如果仍然同号，尝试使用优化方法找到最小值
+  # if (f_lower * f_upper > 0) {
+  #   warning(paste("Unable to find interval with opposite signs for", func_type, 
+  #                 ". Using optimization to find minimum."))
+  #   
+  #   # 使用optimize找到目标函数的最小值
+  #   opt_result <- optimize(function(x) abs(objective(x)), lower = lower, upper = upper)
+  #   return(opt_result$minimum)
+  # }
+  
+  # 使用uniroot求解
+  result <- uniroot(objective, interval = c(lower, upper), tol = tol, extendInt = "yes")
+  return(result$root)
+}
+
+# 计算最优参数
+C1_opt <- find_optimal_parameter("beta1")
+C2_opt <- find_optimal_parameter("beta2")
+c1_opt <- find_optimal_parameter("m1")
+c2_opt <- find_optimal_parameter("m2")
+# c2_opt <- find_optimal_parameter("m2", lower = 0.001, upper = 100) #对于m2，调整搜索区间
+
+# 使用最优参数定义最终函数
+beta1 <- function(t) {
+  unnorm <- beta1_unnorm(t, C1_opt)
+  const <- sum(unnorm) * dt
+  (unnorm / const)*(abs(t) <= 0.5)
+}
+
+beta2 <- function(t) {
+  unnorm <- beta2_unnorm(t, C2_opt)
+  const <- sum(unnorm) * dt
+  (unnorm / const)*(abs(t) <= 0.5)
+}
+
+m1 <- function(z1, t) {
+  unnorm <- m1_unnorm(z1, t, c1_opt)
+  const <- sum(unnorm) * dt
+  (unnorm / const)*(abs(t) <= 0.5)
+}
+
+m2 <- function(z2, t) {
+  unnorm <- m2_unnorm(z2, t, c2_opt)
+  const <- sum(unnorm) * dt
+  (unnorm / const)*(abs(t) <= 0.5)
+}
+
+```
+
+
+```{r}
+# 生成误差项epsilon
+generate_epsilon <- function() {
+  omega <- rlnorm(length(t), meanlog = 0, sdlog = 1)
+  epsilon <- omega / (sum(omega) * dt)
+  return(epsilon)
+}
+
+# # 生成数据
+# set.seed(123)  # 设置随机种子以确保可重复性
+# Z <- generate_Z(n, rho)
+# X <- generate_X(Z, alpha)
+# X1 <- X$X1
+# X2 <- X$X2
+# 
+# # 生成Y(⋅) for Model 1
+# Y <- matrix(0, nrow = n, ncol = length(t))
+# for (i in 1:n) {
+#   log_component <- 
+#     X1[i] * log(beta1(t)) + 
+#     X2[i] * log(beta2(t)) + 
+#     log(m1(Z[i,1], t)) + 
+#     log(m2(Z[i,2], t)) + 
+#     log(generate_epsilon())
+#   
+#   # 指数化并归一化 (确保密度函数的积分为1)
+#   unnorm_density <- exp(log_component)
+#   Y[i,] <- unnorm_density / (sum(unnorm_density) * dt)
+# }
+
+```
+
+
+```{r}
+# 生成Model 1的数据
+generate_model1 <- function(n, rho = 0, alpha = 0.5) {
+  # 生成协变量Z
+  Z <- generate_Z(n, rho)
+  # 生成X1和X2
+  X <- generate_X(Z, alpha)
+  X1 <- X$X1
+  X2 <- X$X2
+  
+  # 计算定义域的测度
+  T_measure <- max(t) - min(t)  # 对于[-0.5, 0.5]，这应该是1
+  
+  # 生成Y(⋅)
+  Y <- matrix(0, nrow = n, ncol = length(t))
+  for (i in 1:n) {
+    # 计算X1 ⊙ β1(·) 在CLR空间中的表示
+    clr_beta1 <- log(beta1(t)+ 1e-10) - sum(log(beta1(t)+ 1e-10) * dt) / T_measure
+    clr_X1_beta1 <- X1[i] * clr_beta1
+    
+    # 计算X2 ⊙ β2(·) 在CLR空间中的表示
+    clr_beta2 <- log(beta2(t)+ 1e-10) - sum(log(beta2(t)+ 1e-10) * dt) / T_measure
+    clr_X2_beta2 <- X2[i] * clr_beta2
+    
+    # 计算m1(Z1, ·) 在CLR空间中的表示
+    m1_z <- m1(Z[i,1], t)
+    clr_m1 <- log(m1_z+ 1e-10) - sum(log(m1_z+ 1e-10) * dt) / T_measure
+    
+    # 计算m2(Z2, ·) 在CLR空间中的表示
+    m2_z <- m2(Z[i,2], t)
+    clr_m2 <- log(m2_z+ 1e-10) - sum(log(m2_z+ 1e-10) * dt) / T_measure
+    
+    # 计算ε(·) 在CLR空间中的表示
+    epsilon <- generate_epsilon()
+    clr_epsilon <- log(epsilon+ 1e-10) - sum(log(epsilon+ 1e-10) * dt) / T_measure
+    
+    # 在CLR空间中组合所有部分
+    clr_Y <- clr_X1_beta1 + clr_X2_beta2 + clr_m1 + clr_m2 + clr_epsilon
+    
+    # 应用逆CLR变换得到最终的密度函数
+    Y[i,] <- exp(clr_Y)
+    Y[i,] <- Y[i,] / (sum(Y[i,]) * dt) #归一化处理
+  }
+  return(list(Y = Y, X1 = X1, X2 = X2, Z = Z))
+}
+
+```
+
+
+```{r}
+# 计算两个密度函数之间的Bayes距离平方
+bayes_distance_sq <- function(f, g, t) {
+  # 计算定义域的测度（长度）
+  T_measure <- max(t) - min(t)  # 对于[-0.5, 0.5]，这应该是1
+  
+  log_f <- log(f)
+  log_g <- log(g)
+  
+  # 计算积分平均 (1/|T|) * ∫ log(f(v)) dv
+  mean_log_f_int <- sum(log_f * dt) / T_measure
+  mean_log_g_int <- sum(log_g * dt) / T_measure
+  clr_f <- log_f - mean_log_f_int
+  clr_g <- log_g - mean_log_g_int
+  
+  # 计算距离平方 ∫ (clr_f(u) - clr_g(u))^2 du
+  distance_sq <- sum((clr_f - clr_g)^2 * dt)
+  return(distance_sq)
+}
+```
+
+
+```{r}
+# 验证Bayes范数
+cat("Bayes norm of beta1:", sqrt(bayes_norm_sq(beta1(t), t)), "\n")
+cat("Bayes norm of beta2:", sqrt(bayes_norm_sq(beta2(t), t)), "\n")
+
+# 验证m函数的期望Bayes范数
+n_test <- 1000
+Z_test <- runif(n_test)
+m1_norms <- sapply(Z_test, function(z) sqrt(bayes_norm_sq(m1(z, t), t)))
+m2_norms <- sapply(Z_test, function(z) sqrt(bayes_norm_sq(m2(z, t), t)))
+cat("Expected Bayes norm of m1:", mean(m1_norms), "\n")
+cat("Expected Bayes norm of m2:", mean(m2_norms), "\n")
+
+```
+
+```{r}
+# 计算真实的m_plus函数
+compute_true_m_plus <- function(Z, t) {
+  n <- nrow(Z)
+  m_plus_true <- matrix(0, nrow = n, ncol = length(t))
+  
+  # 计算定义域的测度
+  T_measure <- max(t) - min(t)  # 对于[-0.5, 0.5]，这应该是1
+  
+  # 计算E(m1(Z1, ·))和E(m2(Z2, ·))
+  # 使用大量样本来近似期望
+  n_large <- 10000
+  Z1_large <- runif(n_large)
+  Z2_large <- runif(n_large)
+  
+  # 计算E(m1(Z1, ·))
+  E_m1 <- rep(0, length(t))
+  for(i in 1:n_large) {
+    E_m1 <- E_m1 + m1(Z1_large[i], t)
+  }
+  E_m1 <- E_m1 / n_large
+  
+  # 计算E(m2(Z2, ·))
+  E_m2 <- rep(0, length(t))
+  for(i in 1:n_large) {
+    E_m2 <- E_m2 + m2(Z2_large[i], t)
+  }
+  E_m2 <- E_m2 / n_large
+  
+  # 计算E(m1)和E(m2)的CLR表示
+  clr_E_m1 <- log(E_m1) - sum(log(E_m1) * dt) / T_measure
+  clr_E_m2 <- log(E_m2) - sum(log(E_m2) * dt) / T_measure
+  
+  # 计算每个样本点的m_plus
+  for(i in 1:n) {
+    # 计算m1(z1, ·)的CLR表示
+    m1_z <- m1(Z[i,1], t)
+    clr_m1 <- log(m1_z) - sum(log(m1_z) * dt) / T_measure
+    
+    # 计算m2(z2, ·)的CLR表示
+    m2_z <- m2(Z[i,2], t)
+    clr_m2 <- log(m2_z) - sum(log(m2_z) * dt) / T_measure
+    
+    clr_m1_centered <- clr_m1 - clr_E_m1
+    m1_centered <- exp(clr_m1_centered)
+    m1_centered <- m1_centered / (sum(m1_centered) * dt)
+    
+    clr_m2_centered <- clr_m2 - clr_E_m2
+    m2_centered <- exp(clr_m2_centered)
+    m2_centered <- m2_centered / (sum(m2_centered) * dt)
+    
+    clr_m1_centered <- log(m1_centered) - sum(log(m1_centered) * dt) / T_measure
+    clr_m2_centered <- log(m2_centered) - sum(log(m2_centered) * dt) / T_measure
+    clr_m_plus <- clr_m1_centered + clr_m2_centered
+    m_plus_true[i,] <- exp(clr_m_plus)
+    m_plus_true[i,] <- m_plus_true[i,] / (sum(m_plus_true[i,]) * dt)
+  }
+  return(m_plus_true)
+}
+
+```
+
+
+```{r}
+create_model_func <- function(rho = 0, alpha = 0.5) {
+  function(n) {
+    generate_model1(n, rho, alpha)
+  }
+}
+```
+
+
+```{r}
+# 蒙特卡洛模拟函数
+monte_carlo_simulation <- function(model_func, n, n_sim = 500, add = 10) {
+  # 存储结果
+  beta1_errors <- numeric(n_sim)
+  beta2_errors <- numeric(n_sim)
+  
+  # 存储所有估计值
+  beta1_estimates <- matrix(0, nrow = n_sim, ncol = length(t))
+  beta2_estimates <- matrix(0, nrow = n_sim, ncol = length(t))
+  mhat_estimates <- array(0, dim = c(n_sim, n, length(t)))
+  
+  # 存储所有真实值
+  m_plus_true_all <- array(0, dim = c(n_sim, n, length(t)))
+  
+  # 获取真实值
+  beta1_true <- beta1(t)
+  beta2_true <- beta2(t)
+  
+  # 记录计算时间
+  start_time <- Sys.time()
+  
+  for (sim in 1:n_sim) {
+    tryCatch({
+      # 生成数据
+      set.seed(123 + sim)
+      data <- model_func(n)
+      
+      # 计算真实的m_plus
+      m_plus_true <- compute_true_m_plus(data$Z, t)
+      m_plus_true_all[sim,,] <- m_plus_true
+      
+      # 准备数据
+      X_training <- data$Z[, 1:2]  # 非参数部分协变量 (Z1, Z2)
+      
+      # 将X1和X2转换为三维数组格式 (n × p × T)
+      Z_training <- array(0, dim = c(n, 2, length(t)))
+      for (i in 1:n) {
+        Z_training[i, 1, ] <- data$X1[i]  # X1在所有时间点上相同
+        Z_training[i, 2, ] <- data$X2[i]  # X2在所有时间点上相同
+      }
+
+      Y_training <- data$Y  # 响应变量
+      
+      # 使用CBS选择带宽
+      cbs_result <- CBS_partially_linear(
+        X_test = X_training,
+        X_training = X_training,
+        Z_training = Z_training,
+        Y_training = Y_training,
+        add = add
+      )
+      
+      # 获取最优带宽
+      h_vector <- cbs_result$optimal_smoothing
+      
+      # 使用SBF进行估计
+      sbf_result <- SBF_partially_linear(
+        X_test = X_training,
+        X_training = X_training,
+        Z_test = Z_training,
+        Z_training = Z_training,
+        Y_training = Y_training,
+        h_vector = h_vector,
+        add = add
+      )
+      
+      # 提取估计结果
+      betahat <- sbf_result$betahat  # 线性部分参数估计
+      mhat <- sbf_result$mhat        # 非线性部分函数估计
+      yhat <- sbf_result$yhat        # 预测值
+      
+      # 打印估计结果维度
+      cat(sprintf("模拟 %d: betahat长度 - %d\n", sim, length(betahat)))
+      cat(sprintf("模拟 %d: mhat维度 - %d×%d×%d\n", 
+                  sim, dim(mhat)[1], dim(mhat)[2], dim(mhat)[3]))
+      cat(sprintf("模拟 %d: yhat维度 - %d×%d\n", 
+                  sim, nrow(yhat), ncol(yhat)))
+      
+      # 存储估计值
+      beta1_estimates[sim,] <- rep(betahat[1], length(t))  # 将标量扩展为函数
+      beta2_estimates[sim,] <- rep(betahat[2], length(t))  # 将标量扩展为函数
+      mhat_estimates[sim,,] <- mhat[,1,]  # 提取第一个非参数部分
+      
+      # 打印进度
+      if (sim %% 50 == 0) {
+        cat(sprintf("完成 %d/%d 次模拟\n", sim, n_sim))
+      }
+    }, error = function(e) {
+      cat(sprintf("模拟 %d 出错: %s\n", sim, e$message))
+      # 打印调用栈以帮助调试
+      cat("调用栈:\n")
+      print(sys.calls())
+    })
+  }
+  
+  # 计算计算时间
+  end_time <- Sys.time()
+  computation_time <- as.numeric(difftime(end_time, start_time, units = "secs")) / n_sim
+  
+  # 计算β的统计量
+  beta1_stats <- compute_beta_stats(beta1_estimates, beta1_true, t, n_sim)
+  beta2_stats <- compute_beta_stats(beta2_estimates, beta2_true, t, n_sim)
+  
+  # 计算m+的统计量
+  mplus_stats <- compute_mplus_stats(mhat_estimates, m_plus_true_all, t, n_sim, n)
+  
+  # 返回结果
+  return(list(
+    beta1_mse = beta1_stats$mse,
+    beta1_sb = beta1_stats$sb,
+    beta1_var = beta1_stats$var,
+    beta2_mse = beta2_stats$mse,
+    beta2_sb = beta2_stats$sb,
+    beta2_var = beta2_stats$var,
+    mplus_mise = mplus_stats$mise,
+    mplus_isb = mplus_stats$isb,
+    mplus_iv = mplus_stats$iv,
+    time = computation_time
+  ))
+}
+
+```
+
+
+```{r}
+# 计算β的统计量
+compute_beta_stats <- function(beta_estimates, beta_true, t, n_sim) {
+  # 首先，将所有β估计值转换到CLR空间
+  clr_beta_estimates <- apply(beta_estimates, 1, function(beta_hat) {
+    log_beta <- log(beta_hat+ 1e-10)
+    mean_log_beta <- sum(log_beta * dt) / (max(t) - min(t))
+    clr_beta <- log_beta - mean_log_beta
+    return(clr_beta)
+  })
+  
+  # 计算CLR空间中的平均值
+  E_clr_beta_hat <- rowMeans(clr_beta_estimates)
+  
+  # 将CLR平均值转换回密度空间
+  E_beta_hat <- exp(E_clr_beta_hat)
+  E_beta_hat <- E_beta_hat / (sum(E_beta_hat) * dt)
+  
+  # 计算MSE
+  mse_values <- apply(beta_estimates, 1, function(beta_hat) {
+    bayes_distance_sq(beta_hat, beta_true, t)
+  })
+  mse <- mean(mse_values)
+  
+  # 计算SB
+  sb <- bayes_distance_sq(E_beta_hat, beta_true, t)
+  
+  # 计算Var
+  var_values <- apply(beta_estimates, 1, function(beta_hat) {
+    bayes_distance_sq(beta_hat, E_beta_hat, t)
+  })
+  var <- mean(var_values)
+  
+  return(list(mse = mse, sb = sb, var = var))
+}
+
+```
+
+
+```{r}
+# 计算m+的统计量
+compute_mplus_stats <- function(mhat_estimates, m_plus_true, t, n_sim, n) {
+  # 初始化
+  E_m_hat <- matrix(0, nrow = n, ncol = length(t))
+  
+  # 对每个z点计算E(m_hat(z,·))
+  for (i in 1:n) {
+    # 提取所有模拟中在z_i点的m_hat估计值
+    m_hat_at_zi <- mhat_estimates[, i, ]
+    
+    # 将所有估计值转换到CLR空间
+    clr_m_hat_at_zi <- apply(m_hat_at_zi, 1, function(m_hat) {
+      log_m <- log(m_hat+ 1e-10)
+      mean_log_m <- sum(log_m * dt) / (max(t) - min(t))
+      clr_m <- log_m - mean_log_m
+      return(clr_m)
+    })
+    
+    # 计算CLR空间中的平均值
+    E_clr_m_hat_at_zi <- rowMeans(clr_m_hat_at_zi)
+    
+    # 将CLR平均值转换回密度空间
+    E_m_hat[i, ] <- exp(E_clr_m_hat_at_zi)
+    E_m_hat[i, ] <- E_m_hat[i, ] / (sum(E_m_hat[i, ]) * dt)
+  }
+  
+  # 计算MISE
+  # 先计算每个z点的期望，然后对z积分
+  mise_z <- numeric(n)
+  for (i in 1:n) {
+    # 对于每个z点，计算所有模拟的期望
+    mise_sim <- numeric(n_sim)
+    for (sim in 1:n_sim) {
+      mise_sim[sim] <- bayes_distance_sq(mhat_estimates[sim, i, ], m_plus_true[sim, i, ], t)
+    }
+    mise_z[i] <- mean(mise_sim)  # E(||·||^2) for this z
+  }
+  mise <- sum(mise_z * dt)   # ∫ E(||·||^2) dz
+  
+  # 计算ISB
+  # 先计算每个z点的偏差平方，然后对z积分
+  isb_z <- numeric(n)
+  for (i in 1:n) {
+    isb_z[i] <- bayes_distance_sq(E_m_hat[i, ], m_plus_true[1, i, ], t)
+  }
+  isb <- sum(isb_z * dt)  # ∫ ||·||^2 dz
+  
+  # 计算IV
+  # 先计算每个z点的期望，然后对z积分
+  iv_z <- numeric(n)
+  for (i in 1:n) {
+    # 对于每个z点，计算所有模拟的期望
+    iv_sim <- numeric(n_sim)
+    for (sim in 1:n_sim) {
+      iv_sim[sim] <- bayes_distance_sq(mhat_estimates[sim, i, ], E_m_hat[i, ], t)
+    }
+    iv_z[i] <- mean(iv_sim)  # E(||·||) for this z
+  }
+  iv <- sum(iv_z * dt)  # ∫ E(||·||) dz
+  
+  return(list(mise = mise, isb = isb, iv = iv))
+}
+
+```
+
+```{r}
+# 添加compute_statistics函数
+compute_statistics <- function(errors) {
+  return(c(
+    MSE = mean(errors),
+    SB = (mean(sqrt(errors)))^2,  # 近似平方偏差
+    Var = var(errors)
+  ))
+}
+```
+
+```{r}
+# 运行蒙特卡洛模拟
+n_values <- c(200, 400)
+alpha_values <- c(0, 0.25, 0.5, 0.75, 1)
+results_plam <- list()
+
+for (n in n_values) {
+  for (alpha in alpha_values) {
+    cat(sprintf("开始样本量 n = %d, alpha = %.2f 的模拟\n", n, alpha))
+    
+    model_func <- create_model_func(rho = 0, alpha = alpha)
+    
+    # 运行模拟
+    key <- paste0("n", n, "_alpha", alpha)
+    results_plam[[key]] <- tryCatch({
+      monte_carlo_simulation(
+        model_func = model_func,
+        n = n,
+        n_sim = 10,  # 开始时使用较小的模拟次数
+        add = 10
+      )
+    }, error = function(e) {
+      cat(sprintf("模拟 n=%d, alpha=%.2f 出错: %s\n", n, alpha, e$message))
+      return(NULL)
+    })
+  }
+}
+
+# 输出结果
+cat("PLAM 模拟结果 (乘以1000):\n")
+cat("n | alpha | MSE(β1) | SB(β1) | Var(β1) | MSE(β2) | SB(β2) | Var(β2) | MISE(m+) | ISB(m+) | IV(m+) | Time(sec)\n")
+
+for (n in n_values) {
+  for (alpha in alpha_values) {
+    key <- paste0("n", n, "_alpha", alpha)
+    res <- results_plam[[key]]
+    
+    if (!is.null(res)) {
+      cat(sprintf("%d | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f | %.2f\n",
+                  n, alpha, 
+                  res$beta1_mse * 1000, res$beta1_sb * 1000, res$beta1_var * 1000,
+                  res$beta2_mse * 1000, res$beta2_sb * 1000, res$beta2_var * 1000,
+                  res$mplus_mise * 1000, res$mplus_isb * 1000, res$mplus_iv * 1000,
+                  res$time))
+    } else {
+      cat(sprintf("%d | %.2f | NA | NA | NA | NA | NA | NA | NA | NA | NA | NA\n", n, alpha))
+    }
+  }
+}
+```
+
+
+
+
+
+
+
+
+
+
+
